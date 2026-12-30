@@ -1,222 +1,144 @@
-import slack
-import requests
-from flask import Flask, request, Response #jsonify
-from slackeventsapi import SlackEventAdapter
-# from slack_bolt import App
-# from slack_bolt.adapter.flask import SlackRequestHandler
+import json
+import logging
+import os
+import threading
+from collections import Counter
+from pathlib import Path
 
-vote_dict = {}
-players_voted = {}
-phase = False # True = Day, False = Night
+from slack_bolt import App
+from slack_bolt.adapter.socket_mode import SocketModeHandler
 
-# Initialize Flask app and Slack app
-app = Flask(__name__)
-slack_event_adapter = SlackEventAdapter(SIGNING_SECRET,'/slack/events', app)
+# Channel IDs (not names): private channels all report the name "privategroup".
+MAIN = os.environ["MAIN_CHANNEL_ID"]
+MAFIA = os.environ["MAFIA_CHANNEL_ID"]
+MODS = os.environ["MODS_CHANNEL_ID"]
+LOG = os.environ.get("LOG_CHANNEL_ID")  # optional, keep it mods-only
 
-client = slack.WebClient(
-                token=SLACK_TOKEN)
-BOT_ID = client.api_call("auth.test")['user_id']
+STATE_FILE = Path(os.environ.get("STATE_FILE", "data/state.json"))
+LOCK = threading.Lock()
 
-#client.chat_postMessage(channel='#test', text="hello world")
 
-# @slack_event_adapter.on('message')
-# def message(payload):
-#     event = payload.get('event',{})
-#     channel_id = event.get('channel')
-#     user_id = event.get('user')
-#     text = event.get('text')
+def new_state(is_day=False):
+    return {"is_day": is_day, "votes": {}, "mod_votes": {}}
 
-#     if user_id != BOT_ID:
-#         client.chat_postMessage(channel=channel_id, text=text)
-def get_bot_channel():
-    channels = client.conversations_list()['channels']
-    for channel in channels:
-        if channel['name'] == 'bot-commands':
-            return channel['id']
-    else:
-        return None
 
-@app.route('/vote', methods=['GET','POST'])
-def vote():
-    data = request.form
-    print(data)
-    user_id = data.get('user_id')
-    user_name = data.get('user_name')
-    text = data.get('text')
-    channel_id = data.get('channel_id')
-    channel_name = data.get('channel_name')
+def load_state():
+    return json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else new_state()
 
-    print(phase, channel_name)
-    if (phase and channel_name == 'main-chat') or (not phase and channel_name == 'villains'):
-        player_vote(user_id, user_name, text, channel_id)
-    elif channel_name == 'moderators':
-        mod_vote(user_id, user_name, text, channel_id)
-    else:
-        client.chat_postEphemeral(channel=channel_id, user=user_id, text="It's not the right time/place to use this command! You may only vote in #main-chat during the day, or in #villains during the night if you are a villain. Right now the phase is " + \
-                                  ("Day." if phase else "Night."))
-    return Response(), 200
 
-def player_vote(user_id, user_name, text, channel_id):
-    """
-    Vote cast by player.
-    """
-    voted_before = None
-    if user_id in players_voted:
-        voted_before = players_voted[user_id][1]    
-    players_voted[user_id] = (user_name, text)
+def save_state():
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(STATE_FILE)
 
-    if text not in vote_dict:
-        vote_dict[text] = 1
-    else:
-        vote_dict[text] += 1
 
-    if not voted_before:
-        client.chat_postMessage(channel=channel_id, text=" " + user_name + " voted for " + text + ", Current votes = " + str(vote_dict[text]))
-        
-        client.chat_postMessage(channel=get_bot_channel(), text=" " + user_name + " voted for " + text + ", Current votes = " + str(vote_dict[text]))
-    else:
-        if vote_dict[voted_before] == 1:
-            del vote_dict[voted_before]
+state = load_state()
+app = App(token=os.environ["SLACK_BOT_TOKEN"])
+
+
+def tally():
+    """Player votes plus moderator adjustments."""
+    counts = Counter(state["votes"].values())
+    for name, n in state["mod_votes"].items():
+        counts[name] += n
+    return +counts  # drops zero and negative entries
+
+
+def format_tally(title):
+    rows = [f"{name}: {n}" for name, n in tally().most_common()]
+    return "\n".join([title] + (rows or ["No votes."]))
+
+
+def phase_name():
+    return "Day" if state["is_day"] else "Night"
+
+
+def can_vote_in(channel):
+    return channel == (MAIN if state["is_day"] else MAFIA)
+
+
+def clean(text):
+    return (text or "").strip().lstrip("@").lower()
+
+
+def announce(client, channel, message):
+    client.chat_postMessage(channel=channel, text=message)
+    if LOG and LOG != channel:
+        client.chat_postMessage(channel=LOG, text=message)
+
+
+@app.command("/vote")
+def vote(ack, command, respond, client):
+    ack()
+    channel, user = command["channel_id"], command["user_id"]
+    target = clean(command.get("text"))
+    if not target:
+        return respond("Usage: /vote name")
+    with LOCK:
+        if channel == MODS:
+            state["mod_votes"][target] = state["mod_votes"].get(target, 0) + 1
+            verb = "added a vote for"
+        elif can_vote_in(channel):
+            previous = state["votes"].get(user)
+            if previous == target:
+                return respond(f"You're already voting for {target}.")
+            state["votes"][user] = target
+            verb = "changed their vote to" if previous else "voted for"
         else:
-            vote_dict[voted_before] -= 1
-        client.chat_postMessage(channel=channel_id, text=" " + user_name + " changed their vote to " + text + ", Current votes = " + str(vote_dict[text]))
-        client.chat_postMessage(channel=get_bot_channel(), text=" " + user_name + " changed their vote to " + text + ", Current votes = " + str(vote_dict[text]))
+            return respond(f"You can't vote here right now. It is {phase_name()}.")
+        save_state()
+        count = tally()[target]
+    announce(client, channel, f"<@{user}> {verb} {target}. Current votes: {count}")
 
-def mod_vote(user_id, user_name, text, channel_id):
-    """
-    Vote cast by moderator.
-    """
-    if text not in vote_dict:
-        vote_dict[text] = 1
-    else:
-        vote_dict[text] += 1
 
-    client.chat_postMessage(channel=channel_id, text=" " + user_name + " voted for " + text + ", current votes = " + str(vote_dict[text]))
-
-def vote_count_to_str():
-    sorted_dict = sorted(vote_dict.items(), key=lambda x: x[1], reverse=True)
-    print_str = "The current votes are: \n"
-    for name, count in sorted_dict:
-        print_str += "" + name + ": " + str(count) + "\n"
-    return print_str
-
-@app.route('/removevote', methods=['GET','POST'])
-def remove_vote():
-    data = request.form
-    print(data)
-    user_id = data.get('user_id')
-    user_name = data.get('user_name')
-    text = data.get('text')
-    channel_id = data.get('channel_id')
-    channel_name = data.get('channel_name')
-
-    print(phase, channel_name)
-    if (phase and channel_name == 'main-chat') or (not phase and channel_name == 'villains'):
-        player_remove(user_id, user_name, text, channel_id)
-    elif channel_name == 'moderators':
-        mod_remove(user_id, user_name, text, channel_id)
-    else:
-        client.chat_postEphemeral(channel=channel_id, user=user_id, text="It's not the right time/place to use this command! You may only remove your vote in #main-chat during the day, or in #villains during the night if you are a villain. Right now the phase is " + \
-                                  ("Day." if phase else "Night."))
-    return Response(), 200
-
-def player_remove(user_id, user_name, text, channel_id):
-    """
-    Vote cast by player.
-    """
-    voted_before = None
-    if user_id in players_voted:
-        voted_before = players_voted[user_id][1]    
-        del players_voted[user_id]
-
-        client.chat_postMessage(channel=channel_id, text=" " + user_name + " removed their vote for " + voted_before + ", Current votes = " + str(vote_dict[voted_before] - 1))
-        
-        if vote_dict[voted_before] == 1:
-            del vote_dict[voted_before]
+@app.command("/removevote")
+def remove_vote(ack, command, respond, client):
+    ack()
+    channel, user = command["channel_id"], command["user_id"]
+    with LOCK:
+        if channel == MODS:
+            target = clean(command.get("text"))
+            if tally()[target] < 1:
+                return respond("That name has no votes to remove.")
+            state["mod_votes"][target] = state["mod_votes"].get(target, 0) - 1
+        elif can_vote_in(channel):
+            target = state["votes"].pop(user, None)
+            if target is None:
+                return respond("You haven't voted this phase.")
         else:
-            vote_dict[voted_before] -= 1
-        
-    else:
-        client.chat_postEphemeral(channel=channel_id, user=user_id, text="You have not previously cast a vote during this phase.")
-
-def mod_remove(user_id, user_name, text, channel_id):
-    """
-    Vote cast by moderator.
-    """
-    if text in vote_dict:
-        vote_dict[text] -= 1
-    client.chat_postMessage(channel=channel_id, text=" " + user_name + " removed a vote for " + text + ", current votes = " + str(vote_dict[text]))
+            return respond(f"You can't do that here right now. It is {phase_name()}.")
+        save_state()
+        count = tally()[target]
+    announce(client, channel, f"<@{user}> removed a vote for {target}. Current votes: {count}")
 
 
-@app.route('/currentvotes', methods=['GET','POST'])
-def currentvotes():
-    data = request.form
-    user_id = data.get('user_id')
-    user_name = data.get('user_name')
-    channel_id = data.get('channel_id')
-    channel_name = data.get('channel_name')
-
-    if (phase and channel_name == 'main-chat') or (not phase and channel_name == 'villains') or (channel_name == 'moderators'):
-        client.chat_postEphemeral(channel=channel_id, user=user_id, text=vote_count_to_str())
-    else:
-        client.chat_postEphemeral(channel=channel_id, user=user_id, text="It's not the right time/place to use this command! You may only view the current votes in #main-chat during the day, or in #villains during the night if you are a villain. Right now the phase is " + \
-                                  ("Day." if phase else "Night."))
-    
-    print(data)
-    return Response(), 200
-
-def final_vote_to_str():
-    sorted_dict = sorted(vote_dict.items(), key=lambda x: x[1], reverse=True)
-    print_str = "The final votes are: \n"
-    for name, count in sorted_dict:
-        print_str += "" + name + ": " + str(count) + "\n"
-    return print_str
-
-@app.route('/endphase', methods=['GET','POST'])
-def endphase():
-    data = request.form
-    user_id = data.get('user_id')
-    user_name = data.get('user_name')
-    channel_id = data.get('channel_id')
-    channel_name = data.get('channel_name')
-
-    if channel_name != 'moderators':
-        client.chat_postEphemeral(channel=channel_id, user=user_id, text="This is a mod command! Thanks for being a curious goose :)")
-        return Response(), 200
-    
-    # gets the final vote and clears the vote dicts
-    client.chat_postMessage(channel=channel_id, text=final_vote_to_str())
-    vote_dict.clear()
-    players_voted.clear()
-
-    # updates the phase
-    global phase
-    current_phase = phase
-    client.chat_postMessage(channel=channel_id, text="\nThe phase has changed from " + ("Day" if current_phase else "Night") + " to " + ("Day" if not current_phase else "Night"))
-    phase = not phase
-
-    print(data)
-    return Response(), 200
+@app.command("/currentvotes")
+def current_votes(ack, command, respond):
+    ack()
+    channel = command["channel_id"]
+    with LOCK:
+        if channel == MODS or can_vote_in(channel):
+            respond(format_tally("The current votes are:"))
+        else:
+            respond(f"You can't view votes here right now. It is {phase_name()}.")
 
 
-# # Route for handling slash command requests
-# @app.route("/slack/command", methods=["POST"])
-# def command():
-#     # Parse request body data
-#     data = request.form
+@app.command("/endphase")
+def end_phase(ack, command, respond, client):
+    ack()
+    global state
+    if command["channel_id"] != MODS:
+        return respond("This is a mod command! Thanks for being a curious goose :)")
+    with LOCK:
+        old = phase_name()
+        results = format_tally("The final votes are:")
+        state = new_state(is_day=not state["is_day"])
+        save_state()
+        new = phase_name()
+    client.chat_postMessage(channel=MODS, text=f"{results}\n\nPhase changed from {old} to {new}.")
 
-#     # Call the appropriate function based on the slash command
-#     if data["command"] == "/joke":
-#         message = get_joke()
-#     else:
-#         message = f"Invalid command: {data['command']}"
-
-#     # Return response to Slack
-#     return jsonify({"text": message})
-
-# # Initialize SlackRequestHandler to handle requests from Slack
-# handler = SlackRequestHandler(slack_app)
 
 if __name__ == "__main__":
-    # Start the Flask app on port 5000
-    app.run(port=5000, debug=True)
+    logging.basicConfig(level=logging.INFO)
+    SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"]).start()

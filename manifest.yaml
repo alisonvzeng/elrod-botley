@@ -1,0 +1,24 @@
+display_information:
+  name: Brown Band Mafia Bot
+features:
+  bot_user:
+    display_name: Elrod Botley
+  slash_commands:
+    - command: /vote
+      description: Vote for a player
+      usage_hint: name
+      should_escape: false
+    - command: /removevote
+      description: Remove your vote
+      should_escape: false
+    - command: /currentvotes
+      description: Show the current tally
+      should_escape: false
+    - command: /endphase
+      description: "Mods: end the current phase"
+      should_escape: false
+oauth_config:
+  scopes:
+    bot: [commands, chat:write]
+settings:
+  socket_mode_enabled: true
